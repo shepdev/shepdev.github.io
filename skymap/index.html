@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Skyrim GPS Map (Minimal)</title>
+  <!-- Leaflet stylesheet for map tiles, markers, and popups -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    /* Full-bleed map canvas behind the floating control panel */
+    html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; }
+    #map { position: fixed; inset: 0; z-index: 0; }
+
+    /* Compact, unstyled HUD for quick editing */
+    #hud {
+      position: fixed; top: 8px; left: 8px; z-index: 10;
+      display: flex; flex-direction: column; gap: 6px;
+      width: 280px; max-height: 92vh; overflow: auto;
+      background: #fff; border: 1px solid #000; padding: 8px; font-size: 13px;
+    }
+    details { border-top: 1px solid #ccc; padding-top: 6px; }
+    .row { display: flex; gap: 4px; align-items: center; }
+    input, button { font-size: 12px; padding: 3px 5px; }
+    input[type="text"], input[type="password"] { flex: 1; min-width: 0; }
+    #chatLog, #questList, #peerList { max-height: 110px; overflow: auto; margin: 4px 0; padding: 0; list-style: none; }
+    #gpsStatus { font-weight: 600; }
+  </style>
+</head>
+<body>
+  <p>Click below to access</p>
+  <a href="skymap.html">Skymap Portal</a>
+</body>
+</html>
