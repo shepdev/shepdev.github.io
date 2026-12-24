@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Skyrim GPS Map (Minimal)</title>
+  <!-- Leaflet stylesheet for map tiles, markers, and popups -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    /* Full-bleed map canvas behind the floating control panel */
+    html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; }
+    #map { position: fixed; inset: 0; z-index: 0; }
+
+    /* Compact, unstyled HUD for quick editing */
+    #hud {
+      position: fixed; top: 8px; left: 8px; z-index: 10;
+      display: flex; flex-direction: column; gap: 6px;
+      width: 280px; max-height: 92vh; overflow: auto;
+      background: #fff; border: 1px solid #000; padding: 8px; font-size: 13px;
+    }
+    details { border-top: 1px solid #ccc; padding-top: 6px; }
+    .row { display: flex; gap: 4px; align-items: center; }
+    input, button { font-size: 12px; padding: 3px 5px; }
+    input[type="text"], input[type="password"] { flex: 1; min-width: 0; }
+    #chatLog, #questList, #peerList { max-height: 110px; overflow: auto; margin: 4px 0; padding: 0; list-style: none; }
+    #gpsStatus { font-weight: 600; }
+  </style>
+</head>
+<body>
+  <!-- Map mount target -->
+  <div id="map"></div>
+
+  <!-- Control HUD: GPS, tile toggle, quest CRUD, and P2P guild controls -->
+  <div id="hud">
+    <div id="gpsStatus">GPS: idle</div>
+    <div class="row">
+      <button id="btnGps" type="button">Enable GPS</button>
+      <button id="btnTile" type="button">Toggle Map</button>
+    </div>
+
+    <details open>
+      <summary>Quests</summary>
+      <div class="row">
+        <input id="qTitle" type="text" placeholder="Quest title" />
+        <input id="qAddr" type="text" placeholder="Address or place" />
+        <button id="btnAddQuest" type="button">Add</button>
+      </div>
+      <ul id="questList"></ul>
+    </details>
+
+    <details open>
+      <summary>Guild (P2P)</summary>
+      <div class="row">
+        <input id="gName" type="text" placeholder="Name" value="Traveler" />
+        <input id="gCode" type="text" maxlength="4" placeholder="4-digit" style="width:62px;flex:none" />
+      </div>
+      <div class="row">
+        <input id="gPass" type="password" placeholder="Optional passphrase" />
+        <button id="btnJoin" type="button">Join</button>
+        <button id="btnLeave" type="button" disabled>Leave</button>
+      </div>
+      <div class="row">
+        <label><input id="chkGhost" type="checkbox" /> Ghost</label>
+        <label><input id="chkExact" type="checkbox" /> Exact GPS</label>
+      </div>
+      <div id="gInfo">Not connected</div>
+      <ul id="peerList"></ul>
+      <div class="row">
+        <input id="chatIn" type="text" placeholder="Chat message..." />
+        <button id="btnSend" type="button">Send</button>
+      </div>
+      <ul id="chatLog"></ul>
+    </details>
+  </div>
+
+  <!-- Leaflet client library (global `L`) -->
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    // ---------- STATE ----------
+    // Single mutable store so map, GPS, quests, and P2P guild code share one source of truth.
+    const S = {
+      lat: 39.9612, lng: -82.9988, heading: 0, // Fallback coordinates (Columbus, OH) until GPS resolves
+      tileMode: 'sat', // 'sat' = Esri World Imagery, 'osm' = OpenStreetMap
+      quests: JSON.parse(localStorage.getItem('quests') || '[]'), // Persisted quest pins
+      blocked: new Set(JSON.parse(localStorage.getItem('blocked') || '[]')), // Persisted blocked peer IDs
+      gpsWatchId: null, // Active navigator.geolocation.watchPosition ID
+      room: null, // Active Trystero room instance
+      selfId: Math.random().toString(36).slice(2, 10), // Local tie-breaker ID for host election
+      joinedAt: Date.now(), // Used with selfId to pick the longest-connected host
+      peers: new Map(), // peerId -> { name, lat, lng, ghost, joinedAt, lastSeen, marker }
+      hostId: null, // Current elected host peerId
+      epoch: 0, // Monotonic counter incremented on host changes
+      lastChatAt: 0, // Timestamp of last outbound chat message (simple rate limit)
+      sendCtrl: null, sendGps: null, sendChat: null, sendSnap: null // Trystero action senders
+    };
+
+    // Shorthand DOM lookup helper
+    const $ = id => document.getElementById(id);
+
+    // ---------- MAP ----------
+    const map = L.map('map', { zoomControl: false }).setView([S.lat, S.lng], 13);
+    const satLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}');
+    const osmLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png');
+    satLayer.addTo(map);
+
+    // Local player marker and a dedicated layer group for quest pins
+    const playerMarker = L.circleMarker([S.lat, S.lng], { radius: 7, color: '#000', fillColor: '#2b6cb0', fillOpacity: 1 }).addTo(map);
+    const questLayer = L.layerGroup().addTo(map);
+
+    // Swap between satellite and classic OSM base layers
+    $('btnTile').onclick = () => {
+      if (S.tileMode === 'sat') { map.removeLayer(satLayer); osmLayer.addTo(map); S.tileMode = 'osm'; }
+      else { map.removeLayer(osmLayer); satLayer.addTo(map); S.tileMode = 'sat'; }
+    };
+
+    // ---------- GEOLOCATION ----------
+    const GPS_OPTS = { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 };
+
+    // Updates the HUD status line with a consistent prefix
+    function setGpsStatus(msg) { $('gpsStatus').textContent = 'GPS: ' + msg; }
+
+    // Handles valid GPS fixes: updates state, moves the player marker, and shares with peers
+    function onGpsOk(pos) {
+      S.lat = pos.coords.latitude;
+      S.lng = pos.coords.longitude;
+      S.heading = pos.coords.heading || 0;
+      playerMarker.setLatLng([S.lat, S.lng]);
+      setGpsStatus(`${S.lat.toFixed(4)}, ${S.lng.toFixed(4)}`);
+      broadcastGps();
+    }
+
+    // Surfaces GeolocationPositionError codes (1=denied, 2=unavailable, 3=timeout)
+    function onGpsErr(err) {
+      setGpsStatus(`error ${err.code} (${err.message || 'denied/unavailable'})`);
+    }
+
+    // Triggers an immediate fix (to surface a prompt if needed) and starts continuous watching
+    function startGps() {
+      if (!navigator.geolocation) return setGpsStatus('not supported');
+      navigator.geolocation.getCurrentPosition(onGpsOk, onGpsErr, GPS_OPTS);
+      if (S.gpsWatchId !== null) navigator.geolocation.clearWatch(S.gpsWatchId); // Prevent duplicate watchers
+      S.gpsWatchId = navigator.geolocation.watchPosition(onGpsOk, onGpsErr, GPS_OPTS);
+    }
+
+    // Checks HTTPS/localhost and Permissions API state before asking the user to click Enable GPS
+    async function initGps() {
+      if (!window.isSecureContext) return setGpsStatus('requires HTTPS or localhost');
+      if (navigator.permissions?.query) {
+        try {
+          const p = await navigator.permissions.query({ name: 'geolocation' });
+          const apply = st => st === 'granted'
+            ? startGps()
+            : setGpsStatus(st === 'denied' ? 'denied (enable in browser)' : 'click Enable GPS');
+          apply(p.state);
+          p.addEventListener('change', () => apply(p.state)); // React if user toggles site permission
+          return;
+        } catch {}
+      }
+      setGpsStatus('click Enable GPS');
+    }
+
+    $('btnGps').onclick = startGps;
+    initGps();
+
+    // ---------- QUESTS ----------
+    // Persists the quests array to localStorage
+    function saveQuests() { localStorage.setItem('quests', JSON.stringify(S.quests)); }
+
+    // Rebuilds map markers and the sidebar quest list from S.quests
+    function renderQuests() {
+      questLayer.clearLayers();
+      const ul = $('questList');
+      ul.innerHTML = '';
+      S.quests.forEach((q, i) => {
+        L.marker([q.lat, q.lng]).addTo(questLayer).bindPopup(q.title);
+        const li = document.createElement('li');
+        li.className = 'row';
+        li.innerHTML = `<span style="flex:1">${q.title}</span>`;
+        const go = document.createElement('button');
+        go.textContent = 'Go';
+        go.onclick = () => map.setView([q.lat, q.lng], 15);
+        const del = document.createElement('button');
+        del.textContent = 'x';
+        del.onclick = () => { S.quests.splice(i, 1); saveQuests(); renderQuests(); };
+        li.append(go, del);
+        ul.append(li);
+      });
+    }
+
+    // Geocodes an address via Nominatim, saves the quest, and replicates the list to the guild
+    $('btnAddQuest').onclick = async () => {
+      const title = $('qTitle').value.trim();
+      const addr = $('qAddr').value.trim();
+      if (!title || !addr) return;
+      const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(addr)}`);
+      const data = await res.json();
+      if (!data.length) return alert('Address not found');
+      S.quests.push({ id: Date.now(), title, lat: +data[0].lat, lng: +data[0].lon });
+      $('qTitle').value = '';
+      $('qAddr').value = '';
+      saveQuests();
+      renderQuests();
+      if (S.sendSnap) S.sendSnap({ quests: S.quests });
+    };
+
+    renderQuests();
+
+    // ---------- GUILD P2P (TRYSTERO) ----------
+    // Hashes the 4-digit code + optional passphrase into a collision-resistant room ID
+    async function deriveRoomId(code, pass) {
+      const raw = `skyrim-gps:v1:${code}:${pass || ''}`;
+      const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+      return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 24);
+    }
+
+    // Rounds coordinates to ~110 m unless the user explicitly enables Exact GPS
+    function maybeFuzz(lat, lng) {
+      return $('chkExact').checked ? { lat, lng } : { lat: +lat.toFixed(3), lng: +lng.toFixed(3) };
+    }
+
+    // Deterministically elects the longest-connected non-blocked peer as host
+    function electHost() {
+      const list = [{ id: S.selfId, joinedAt: S.joinedAt }];
+      for (const [id, p] of S.peers) {
+        if (!S.blocked.has(id)) list.push({ id, joinedAt: p.joinedAt || 0 });
+      }
+      list.sort((a, b) => a.joinedAt - b.joinedAt || a.id.localeCompare(b.id));
+      const next = list[0]?.id || S.selfId;
+      if (next !== S.hostId) { S.hostId = next; S.epoch++; }
+      $('gInfo').textContent = S.room
+        ? `Host: ${S.hostId === S.selfId ? 'YOU' : S.hostId} | Peers: ${S.peers.size} | E${S.epoch}`
+        : 'Not connected';
+    }
+
+    // Renders connected peers and toggles block/unblock state in localStorage
+    function renderPeers() {
+      const ul = $('peerList');
+      ul.innerHTML = '';
+      for (const [id, p] of S.peers) {
+        const li = document.createElement('li');
+        li.className = 'row';
+        li.innerHTML = `<span style="flex:1">${p.name} (${p.ghost ? 'ghost' : 'live'})</span>`;
+        const blk = document.createElement('button');
+        blk.textContent = S.blocked.has(id) ? 'Unblock' : 'Block';
+        blk.onclick = () => {
+          if (S.blocked.has(id)) S.blocked.delete(id);
+          else { S.blocked.add(id); if (p.marker) { map.removeLayer(p.marker); p.marker = null; } }
+          localStorage.setItem('blocked', JSON.stringify([...S.blocked]));
+          renderPeers();
+          electHost();
+        };
+        li.append(blk);
+        ul.append(li);
+      }
+    }
+
+    // Appends a message to the chat log and auto-scrolls to the bottom
+    function addChat(name, text) {
+      const li = document.createElement('li');
+      li.textContent = `${name}: ${text}`;
+      $('chatLog').append(li);
+      $('chatLog').scrollTop = $('chatLog').scrollHeight;
+    }
+
+    // Sends fuzzed or exact GPS to the room unless Ghost Mode is active
+    function broadcastGps() {
+      if (!S.sendGps || $('chkGhost').checked) return;
+      const { lat, lng } = maybeFuzz(S.lat, S.lng);
+      S.sendGps({ lat, lng, name: $('gName').value.trim() || 'Traveler', epoch: S.epoch });
+    }
+
+    // Joins a Trystero WebRTC room, wires action channels, and starts heartbeat pruning
+    async function joinGuild() {
+      const code = $('gCode').value.trim();
+      if (!/^\d{4}$/.test(code)) return alert('Enter a 4-digit code');
+      const { joinRoom } = await import('https://esm.run/trystero');
+      const roomId = await deriveRoomId(code, $('gPass').value);
+      S.room = joinRoom({ appId: 'skyrim-gps-minimal' }, roomId);
+
+      // Create four typed P2P data channels: control/heartbeats, GPS, chat, and quest snapshots
+      const [sendCtrl, onCtrl] = S.room.makeAction('ctrl');
+      const [sendGps, onGps] = S.room.makeAction('gps');
+      const [sendChat, onChat] = S.room.makeAction('chat');
+      const [sendSnap, onSnap] = S.room.makeAction('snap');
+      Object.assign(S, { sendCtrl, sendGps, sendChat, sendSnap });
+
+      const sayHello = () => sendCtrl({
+        type: 'hb',
+        name: $('gName').value.trim() || 'Traveler',
+        joinedAt: S.joinedAt,
+        ghost: $('chkGhost').checked,
+        epoch: S.epoch
+      });
+
+      // Control channel: track peer metadata, Ghost Mode, and host elections
+      onCtrl((d, id) => {
+        if (S.blocked.has(id)) return;
+        const p = S.peers.get(id) || { marker: null };
+        Object.assign(p, { name: d.name, joinedAt: d.joinedAt, ghost: d.ghost, lastSeen: Date.now() });
+        S.peers.set(id, p);
+        if (d.ghost && p.marker) { map.removeLayer(p.marker); p.marker = null; }
+        electHost();
+        renderPeers();
+      });
+
+      // GPS channel: create or move peer markers on the map
+      onGps((d, id) => {
+        if (S.blocked.has(id)) return;
+        const p = S.peers.get(id) || { name: d.name, joinedAt: Date.now(), ghost: false };
+        p.lat = d.lat; p.lng = d.lng; p.lastSeen = Date.now();
+        if (!p.marker) {
+          p.marker = L.circleMarker([d.lat, d.lng], { radius: 6, color: '#000', fillColor: '#e53e3e', fillOpacity: 1 })
+            .addTo(map)
+            .bindPopup(p.name);
+        } else {
+          p.marker.setLatLng([d.lat, d.lng]);
+        }
+        S.peers.set(id, p);
+      });
+
+      // Chat channel: append incoming messages from non-blocked peers
+      onChat((d, id) => {
+        if (S.blocked.has(id)) return;
+        addChat(d.name, d.text);
+      });
+
+      // Snapshot channel: sync shared quest arrays across guild members
+      onSnap((d, id) => {
+        if (S.blocked.has(id) || !Array.isArray(d.quests)) return;
+        S.quests = d.quests;
+        saveQuests();
+        renderQuests();
+      });
+
+      S.room.onPeerJoin(() => sayHello());
+      S.room.onPeerLeave(id => {
+        const p = S.peers.get(id);
+        if (p?.marker) map.removeLayer(p.marker);
+        S.peers.delete(id);
+        electHost();
+        renderPeers();
+      });
+
+      $('btnJoin').disabled = true;
+      $('btnLeave').disabled = false;
+      sayHello();
+      electHost();
+
+      // Periodic heartbeat + stale-peer cleanup (triggers host migration if host drops)
+      S._hb = setInterval(() => {
+        if (!S.room) return;
+        sayHello();
+        const now = Date.now();
+        for (const [id, p] of S.peers) {
+          if (now - (p.lastSeen || 0) > 12000) {
+            if (p.marker) map.removeLayer(p.marker);
+            S.peers.delete(id);
+          }
+        }
+        electHost();
+        renderPeers();
+      }, 4000);
+    }
+
+    // Tears down the P2P room, timers, and peer markers cleanly
+    function leaveGuild() {
+      clearInterval(S._hb);
+      if (S.room) S.room.leave();
+      for (const [, p] of S.peers) if (p.marker) map.removeLayer(p.marker);
+      S.peers.clear();
+      S.room = S.sendCtrl = S.sendGps = S.sendChat = S.sendSnap = null;
+      S.hostId = null;
+      $('btnJoin').disabled = false;
+      $('btnLeave').disabled = true;
+      electHost();
+      renderPeers();
+    }
+
+    $('btnJoin').onclick = () => joinGuild().catch(e => alert('Guild error: ' + e.message));
+    $('btnLeave').onclick = leaveGuild;
+
+    // Immediately notify peers when toggling Ghost Mode
+    $('chkGhost').onchange = () => S.sendCtrl?.({
+      type: 'hb',
+      name: $('gName').value.trim() || 'Traveler',
+      joinedAt: S.joinedAt,
+      ghost: $('chkGhost').checked,
+      epoch: S.epoch
+    });
+
+    // Rate-limited (1 msg/sec) outbound chat sender
+    $('btnSend').onclick = () => {
+      const text = $('chatIn').value.trim();
+      const now = Date.now();
+      if (!text || !S.sendChat || now - S.lastChatAt < 1000) return;
+      S.lastChatAt = now;
+      const name = $('gName').value.trim() || 'Traveler';
+      S.sendChat({ name, text });
+      addChat(name, text);
+      $('chatIn').value = '';
+    };
+  </script>
+</body>
+</html>
